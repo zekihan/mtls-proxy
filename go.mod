@@ -1,6 +1,6 @@
 module github.com/zekihan/mtls-proxy
 
-go 1.27.4
+go 1.27.5
 
 require github.com/github/smimesign v0.2.0
 
