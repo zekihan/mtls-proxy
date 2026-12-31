@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +61,11 @@ func TestProxyPreservesRequestTrailers(t *testing.T) {
 }
 
 func TestProxyStreamsResponseDuringUpload(t *testing.T) {
+	t.Run("chunked response", func(t *testing.T) { testStreamingUpload(t, false) })
+	t.Run("fixed length response", func(t *testing.T) { testStreamingUpload(t, true) })
+}
+
+func testStreamingUpload(t *testing.T, fixedLength bool) {
 	ca := newPKI(t)
 	upstream := mtlsUpstream(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		controller := http.NewResponseController(w)
@@ -71,6 +77,9 @@ func TestProxyStreamsResponseDuringUpload(t *testing.T) {
 		if line, err := upload.ReadString('\n'); line != "first\n" || err != nil {
 			t.Errorf("first upload line %q, err %v", line, err)
 			return
+		}
+		if fixedLength {
+			w.Header().Set("Content-Length", strconv.Itoa(len("ready\ndone\n")))
 		}
 		_, _ = io.WriteString(w, "ready\n")
 		if err := controller.Flush(); err != nil {

@@ -294,6 +294,10 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 			return nil
 		},
 	}
+	// ReverseProxy buffers fixed-length responses by default. An upstream may
+	// flush an acknowledgment before reading the rest of an upload.
+	uploadProxy := *proxy
+	uploadProxy.FlushInterval = -1
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A target like "http:evil.example/x" parses as opaque, and the
 		// transport would send it verbatim as the upstream request-target.
@@ -305,8 +309,11 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 		// made by another site, so a web page cannot use the client identity.
 		switch r.Header.Get("Sec-Fetch-Site") {
 		case "", "same-origin", "none":
-			// The upstream may stream a response before the upload finishes.
-			_ = http.NewResponseController(w).EnableFullDuplex()
+			if r.ContentLength != 0 {
+				_ = http.NewResponseController(w).EnableFullDuplex()
+				uploadProxy.ServeHTTP(w, r)
+				return
+			}
 			proxy.ServeHTTP(w, r)
 		default:
 			http.Error(w, "cross-site request not allowed", http.StatusForbidden)
