@@ -478,7 +478,7 @@ func startServe(t *testing.T, ca pki, upstream string) (string, *x509.CertPool) 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	transport := newTransport(ca.leaf(t, x509.ExtKeyUsageClientAuth), ca.pool)
-	go func() { done <- serve(ctx, routes, transport, caFile) }()
+	go func() { done <- serve(ctx, routes, transport, certificateOutput{path: caFile}) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -524,7 +524,7 @@ func TestServeBindFailurePreservesCaOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := []route{{listen: first}, {listen: occupied.Addr().String()}}
-	if err := serve(context.Background(), routes, http.DefaultTransport, caFile); err == nil {
+	if err := serve(context.Background(), routes, http.DefaultTransport, certificateOutput{path: caFile}); err == nil {
 		t.Fatal("serve succeeded with an occupied address")
 	}
 	after, err := os.Stat(caFile)
@@ -557,7 +557,8 @@ func TestServeLogsBoundListenerAddresses(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serve(ctx, routes, http.DefaultTransport, filepath.Join(t.TempDir(), "ca.pem")); err != nil {
+	outputFile := certificateOutput{path: filepath.Join(t.TempDir(), "ca.pem")}
+	if err := serve(ctx, routes, http.DefaultTransport, outputFile); err != nil {
 		t.Fatal(err)
 	}
 	logs := strings.Join(records.all(), "")
@@ -639,7 +640,8 @@ func TestWriteCertificateReplacesSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeCertificate(caFile, serverCert); err != nil {
+	out := certificateOutput{path: caFile}
+	if err := out.write(serverCert); err != nil {
 		t.Fatal(err)
 	}
 	if kept, _ := os.ReadFile(victim); string(kept) != "keep" {
@@ -661,7 +663,8 @@ func TestWriteCertificateRelativePath(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	der := []byte("synthetic certificate")
-	if err := writeCertificate("ca.pem", tls.Certificate{Certificate: [][]byte{der}}); err != nil {
+	out := certificateOutput{path: "ca.pem"}
+	if err := out.write(tls.Certificate{Certificate: [][]byte{der}}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat("ca.pem")
@@ -693,7 +696,8 @@ func TestWriteCertificateRemovesTempFileWhenReplaceFails(t *testing.T) {
 	if err := os.Mkdir(dest, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	err := writeCertificate(dest, tls.Certificate{Certificate: [][]byte{[]byte("synthetic certificate")}})
+	out := certificateOutput{path: dest}
+	err := out.write(tls.Certificate{Certificate: [][]byte{[]byte("synthetic certificate")}})
 	if err == nil {
 		t.Fatal("rename onto a directory succeeded")
 	}
@@ -712,7 +716,8 @@ func TestServeReleasesListenerWhenCAOutputFails(t *testing.T) {
 	if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := serve(context.Background(), []route{{listen: addr, upstream: "example.test"}}, http.DefaultTransport, filepath.Join(parent, "ca.pem"))
+	output := certificateOutput{path: filepath.Join(parent, "ca.pem")}
+	err := serve(context.Background(), []route{{listen: addr, upstream: "example.test"}}, http.DefaultTransport, output)
 	if err == nil {
 		t.Fatal("serve succeeded with a file as the CA parent")
 	}
@@ -740,7 +745,8 @@ func TestWriteCertificateResolvesSymlinkBeforeParent(t *testing.T) {
 	der := []byte("synthetic certificate")
 	cert := tls.Certificate{Certificate: [][]byte{der}}
 	// Keep ".." in the path until the filesystem resolves the symlink.
-	if err := writeCertificate(link+"/../state/ca.pem", cert); err != nil {
+	out := certificateOutput{path: link + "/../state/ca.pem"}
+	if err := out.write(cert); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "target", "state", "ca.pem"))
@@ -876,6 +882,9 @@ func TestRunProtectsClientCredentialsFromCAOutput(t *testing.T) {
 		{"certificate", "client.pem", "-cert"},
 		{"private key", "client.key", "-key"},
 		{"directory alias", "alias/client.key", "-key"},
+		{"new directory before parent", "state/../client.pem", "-cert"},
+		{"new directory before key", "state/../client.key", "-key"},
+		{"new directory before separate output", "state/../ca.pem", ""},
 		{"separate output", "ca.pem", ""},
 		{"replaces existing output", "ca.pem", ""},
 	} {
@@ -891,7 +900,8 @@ func TestRunProtectsClientCredentialsFromCAOutput(t *testing.T) {
 			if err := os.Symlink(dir, filepath.Join(dir, "alias")); err != nil {
 				t.Fatal(err)
 			}
-			caOut := filepath.Join(dir, tc.output)
+			// Keep parent components until the output directory is created.
+			caOut := dir + string(filepath.Separator) + filepath.FromSlash(tc.output)
 			if tc.name == "replaces existing output" {
 				if err := os.WriteFile(caOut, []byte("old certificate"), 0o644); err != nil {
 					t.Fatal(err)

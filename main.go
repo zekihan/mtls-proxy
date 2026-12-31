@@ -182,15 +182,24 @@ func newServerCertificate(routes []route) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-// writeCertificate renames a new file over path, so it never writes through a
+type certificateOutput struct {
+	path   string
+	source certificateSource
+}
+
+// write renames a new file over path, so it never writes through a
 // symlink or into a file that another user created there.
-func writeCertificate(path string, cert tls.Certificate) error {
+func (out certificateOutput) write(cert tls.Certificate) error {
 	// Keep ".." components so the filesystem resolves them after symlinks.
-	dir, _ := filepath.Split(path)
+	dir, _ := filepath.Split(out.path)
 	if dir == filepath.VolumeName(dir) {
 		dir += "."
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Recheck after MkdirAll, since a path containing ".." may now resolve to an input.
+	if err := out.source.checkCAOutput(out.path); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".mtls-proxy-*.pem")
@@ -205,7 +214,7 @@ func writeCertificate(path string, cert tls.Certificate) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(file.Name(), path)
+		err = os.Rename(file.Name(), out.path)
 	}
 	if err != nil {
 		// Cleanup is best-effort; preserve the original write error.
@@ -245,6 +254,23 @@ func newProxy(upstream string, transport http.RoundTripper) http.Handler {
 	return newUpstreamProxy(upstream, transport, false)
 }
 
+// ReverseProxy clones the trailer map before net/http fills in its values.
+// Copy the declared trailers at EOF, before the transport writes them.
+type requestTrailerBody struct {
+	io.ReadCloser
+	in, out http.Header
+}
+
+func (b *requestTrailerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		for name := range b.out {
+			b.out[name] = b.in[name]
+		}
+	}
+	return n, err
+}
+
 func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost bool) http.Handler {
 	target := &url.URL{Scheme: "https", Host: upstream}
 	proxy := &httputil.ReverseProxy{
@@ -252,6 +278,9 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 			r.SetURL(target)
 			if preserveHost {
 				r.Out.Host = r.In.Host
+			}
+			if r.Out.Body != nil && len(r.Out.Trailer) > 0 {
+				r.Out.Body = &requestTrailerBody{ReadCloser: r.Out.Body, in: r.In.Trailer, out: r.Out.Trailer}
 			}
 		},
 		Transport: transport,
@@ -265,6 +294,10 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 			return nil
 		},
 	}
+	// ReverseProxy buffers fixed-length responses by default. An upstream may
+	// flush an acknowledgment before reading the rest of an upload.
+	uploadProxy := *proxy
+	uploadProxy.FlushInterval = -1
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A target like "http:evil.example/x" parses as opaque, and the
 		// transport would send it verbatim as the upstream request-target.
@@ -276,8 +309,11 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 		// made by another site, so a web page cannot use the client identity.
 		switch r.Header.Get("Sec-Fetch-Site") {
 		case "", "same-origin", "none":
-			// The upstream may stream a response before the upload finishes.
-			_ = http.NewResponseController(w).EnableFullDuplex()
+			if r.ContentLength != 0 {
+				_ = http.NewResponseController(w).EnableFullDuplex()
+				uploadProxy.ServeHTTP(w, r)
+				return
+			}
 			proxy.ServeHTTP(w, r)
 		default:
 			http.Error(w, "cross-site request not allowed", http.StatusForbidden)
@@ -410,7 +446,7 @@ func certificateFromEnv(certEnv, keyEnv string, getenv func(string) string) (tls
 	return tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 }
 
-func serve(ctx context.Context, routes []route, transport http.RoundTripper, caOut string) error {
+func serve(ctx context.Context, routes []route, transport http.RoundTripper, caOut certificateOutput) error {
 	listeners := make([]net.Listener, 0, len(routes))
 	defer func() {
 		for _, listener := range listeners {
@@ -432,7 +468,7 @@ func serve(ctx context.Context, routes []route, transport http.RoundTripper, caO
 		if serverCert, err = newServerCertificate(routes); err != nil {
 			return err
 		}
-		if err = writeCertificate(caOut, serverCert); err != nil {
+		if err = caOut.write(serverCert); err != nil {
 			return err
 		}
 	}
@@ -523,7 +559,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, flagOut
 	if err != nil {
 		return err
 	}
-	if needsTLS && source.certFile != "" {
+	if needsTLS {
 		if err := source.checkCAOutput(*caOut); err != nil {
 			return err
 		}
@@ -539,7 +575,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, flagOut
 	if roots.Equal(x509.NewCertPool()) {
 		return errors.New("upstream system trust store contains no certificates")
 	}
-	return serve(ctx, routes, newTransport(cert, roots), *caOut)
+	return serve(ctx, routes, newTransport(cert, roots), certificateOutput{path: *caOut, source: source})
 }
 
 type flagError struct{ error }

@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin || !cgo
 
 package main
 
@@ -9,7 +9,7 @@ import (
 
 func TestLoadCertificateFromIdentityNeedsKeychain(t *testing.T) {
 	_, err := loadCertificate(certificateSource{identity: "clients-laptop"})
-	if err == nil || !strings.Contains(err.Error(), "macOS Keychain") {
+	if err == nil || !strings.Contains(err.Error(), "macOS Keychain") || !strings.Contains(err.Error(), "cgo") {
 		t.Fatalf("err = %v", err)
 	}
 }

@@ -39,3 +39,4 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: go test -race ./...
+      - run: CGO_ENABLED=0 go test -run '^TestLoadCertificateFromIdentityNeedsKeychain$' .
