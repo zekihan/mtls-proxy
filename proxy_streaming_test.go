@@ -9,9 +9,55 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestProxyPreservesRequestTrailers(t *testing.T) {
+	ca := newPKI(t)
+	upstream := mtlsUpstream(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "data" {
+			t.Errorf("upload %q, err %v", body, err)
+			return
+		}
+		w.Header().Set("X-Received-Parts", r.Trailer.Get("X-Upload-Parts"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	transport := newTransport(ca.leaf(t, x509.ExtKeyUsageClientAuth), ca.pool)
+	t.Cleanup(transport.CloseIdleConnections)
+
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{"reverse", newProxy(upstream, transport)},
+		{"forward", newForwardProxy(upstream, transport)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := httptest.NewServer(tc.handler)
+			t.Cleanup(proxy.Close)
+			client := proxy.Client()
+			client.Timeout = 5 * time.Second
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, proxy.URL+"/object", strings.NewReader("data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Host = upstream
+			request.ContentLength = -1
+			request.Trailer = http.Header{"X-Upload-Parts": {"1"}}
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if got := response.Header.Get("X-Received-Parts"); response.StatusCode != http.StatusNoContent || got != "1" {
+				t.Errorf("status %d, upstream received X-Upload-Parts %q, want 204 and 1", response.StatusCode, got)
+			}
+		})
+	}
+}
 
 func TestProxyStreamsResponseDuringUpload(t *testing.T) {
 	ca := newPKI(t)

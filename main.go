@@ -254,6 +254,23 @@ func newProxy(upstream string, transport http.RoundTripper) http.Handler {
 	return newUpstreamProxy(upstream, transport, false)
 }
 
+// ReverseProxy clones the trailer map before net/http fills in its values.
+// Copy the declared trailers at EOF, before the transport writes them.
+type requestTrailerBody struct {
+	io.ReadCloser
+	in, out http.Header
+}
+
+func (b *requestTrailerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		for name := range b.out {
+			b.out[name] = b.in[name]
+		}
+	}
+	return n, err
+}
+
 func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost bool) http.Handler {
 	target := &url.URL{Scheme: "https", Host: upstream}
 	proxy := &httputil.ReverseProxy{
@@ -261,6 +278,9 @@ func newUpstreamProxy(upstream string, transport http.RoundTripper, preserveHost
 			r.SetURL(target)
 			if preserveHost {
 				r.Out.Host = r.In.Host
+			}
+			if r.Out.Body != nil && len(r.Out.Trailer) > 0 {
+				r.Out.Body = &requestTrailerBody{ReadCloser: r.Out.Body, in: r.In.Trailer, out: r.Out.Trailer}
 			}
 		},
 		Transport: transport,
