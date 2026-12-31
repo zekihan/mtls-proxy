@@ -182,15 +182,24 @@ func newServerCertificate(routes []route) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-// writeCertificate renames a new file over path, so it never writes through a
+type certificateOutput struct {
+	path   string
+	source certificateSource
+}
+
+// write renames a new file over path, so it never writes through a
 // symlink or into a file that another user created there.
-func writeCertificate(path string, cert tls.Certificate) error {
+func (out certificateOutput) write(cert tls.Certificate) error {
 	// Keep ".." components so the filesystem resolves them after symlinks.
-	dir, _ := filepath.Split(path)
+	dir, _ := filepath.Split(out.path)
 	if dir == filepath.VolumeName(dir) {
 		dir += "."
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Recheck after MkdirAll, since a path containing ".." may now resolve to an input.
+	if err := out.source.checkCAOutput(out.path); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".mtls-proxy-*.pem")
@@ -205,7 +214,7 @@ func writeCertificate(path string, cert tls.Certificate) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(file.Name(), path)
+		err = os.Rename(file.Name(), out.path)
 	}
 	if err != nil {
 		// Cleanup is best-effort; preserve the original write error.
@@ -410,7 +419,7 @@ func certificateFromEnv(certEnv, keyEnv string, getenv func(string) string) (tls
 	return tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 }
 
-func serve(ctx context.Context, routes []route, transport http.RoundTripper, caOut string) error {
+func serve(ctx context.Context, routes []route, transport http.RoundTripper, caOut certificateOutput) error {
 	listeners := make([]net.Listener, 0, len(routes))
 	defer func() {
 		for _, listener := range listeners {
@@ -432,7 +441,7 @@ func serve(ctx context.Context, routes []route, transport http.RoundTripper, caO
 		if serverCert, err = newServerCertificate(routes); err != nil {
 			return err
 		}
-		if err = writeCertificate(caOut, serverCert); err != nil {
+		if err = caOut.write(serverCert); err != nil {
 			return err
 		}
 	}
@@ -523,7 +532,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, flagOut
 	if err != nil {
 		return err
 	}
-	if needsTLS && source.certFile != "" {
+	if needsTLS {
 		if err := source.checkCAOutput(*caOut); err != nil {
 			return err
 		}
@@ -539,7 +548,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, flagOut
 	if roots.Equal(x509.NewCertPool()) {
 		return errors.New("upstream system trust store contains no certificates")
 	}
-	return serve(ctx, routes, newTransport(cert, roots), *caOut)
+	return serve(ctx, routes, newTransport(cert, roots), certificateOutput{path: *caOut, source: source})
 }
 
 type flagError struct{ error }

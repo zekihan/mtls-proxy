@@ -12,6 +12,9 @@ import (
 )
 
 func (s certificateSource) checkCAOutput(path string) error {
+	if s.certFile == "" {
+		return nil
+	}
 	// A new output has no file identity to compare. The writer handles path errors.
 	output, _ := os.Stat(path)
 	if output == nil {

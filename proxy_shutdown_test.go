@@ -55,7 +55,7 @@ func TestServeDrainsActiveRequestsOnCancellation(t *testing.T) {
 	t.Cleanup(cancel)
 	serveCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- serve(serveCtx, routes, transport, "") }()
+	go func() { done <- serve(serveCtx, routes, transport, certificateOutput{}) }()
 	t.Cleanup(func() {
 		stop()
 		select {
